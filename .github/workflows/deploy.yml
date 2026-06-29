@@ -1,0 +1,168 @@
+name: Deploy to EC2
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build & Validate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - name: Lint (advisory - never blocks deploy)
+        run: |
+          pip install flake8 || true
+          flake8 app/ --max-line-length=120 --statistics || true
+        continue-on-error: true
+
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    needs: build
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      #  AWS credentials 
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      #  Terraform: install 
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.5"
+          terraform_wrapper: false
+
+      #  SSH key pair: generate once per run 
+      - name: Generate SSH key pair
+        run: |
+          ssh-keygen -t rsa -b 4096 -f /tmp/deploy_key -N ""
+          echo "SSH_PRIVATE_KEY<<EOF" >> $GITHUB_ENV
+          cat /tmp/deploy_key >> $GITHUB_ENV
+          echo "EOF" >> $GITHUB_ENV
+          echo "SSH_PUBLIC_KEY=$(cat /tmp/deploy_key.pub)" >> $GITHUB_ENV
+
+      #  Terraform: init 
+      - name: Terraform Init
+        working-directory: terraform
+        run: |
+          terraform init -reconfigure \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="region=${{ secrets.AWS_REGION }}" \
+            -backend-config="key=${{ secrets.PROJECT_NAME }}/terraform.tfstate"
+
+      #  Terraform: plan 
+      - name: Terraform Plan
+        working-directory: terraform
+        env:
+          TF_VAR_project_name: ${{ secrets.PROJECT_NAME }}
+          TF_VAR_aws_region: ${{ secrets.AWS_REGION }}
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+        run: |
+          terraform plan \
+            -var="public_key=${SSH_PUBLIC_KEY}" \
+            -out=tfplan
+
+      #  Terraform: apply 
+      - name: Terraform Apply
+        working-directory: terraform
+        env:
+          TF_VAR_project_name: ${{ secrets.PROJECT_NAME }}
+          TF_VAR_aws_region: ${{ secrets.AWS_REGION }}
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+        run: |
+          terraform apply -auto-approve \
+            -var="public_key=${SSH_PUBLIC_KEY}"
+
+      #  Capture outputs 
+      - name: Capture Terraform outputs
+        working-directory: terraform
+        run: |
+          SERVER_IP=$(terraform output -raw instance_public_ip)
+          RDS_HOST=$(terraform output -raw rds_host)
+          echo "SERVER_IP=${SERVER_IP}" >> $GITHUB_ENV
+          echo "RDS_HOST=${RDS_HOST}" >> $GITHUB_ENV
+
+      #  Wait for EC2 SSH to become available 
+      - name: Wait for SSH
+        run: |
+          echo "$SSH_PRIVATE_KEY" > /tmp/deploy_key
+          chmod 600 /tmp/deploy_key
+          for i in $(seq 1 30); do
+            echo "Attempt $i: checking SSH on $SERVER_IP ..."
+            if ssh -o StrictHostKeyChecking=no \
+                   -o ConnectTimeout=10 \
+                   -i /tmp/deploy_key \
+                   ubuntu@${SERVER_IP} "echo ready" 2>/dev/null; then
+              echo "SSH is up"
+              break
+            fi
+            sleep 15
+          done
+
+      #  Install Ansible 
+      - name: Install Ansible
+        run: |
+          python -m pip install --upgrade pip
+          pip install ansible
+
+      #  Ansible: provision the server 
+      - name: Run Ansible playbook
+        env:
+          ANSIBLE_HOST_KEY_CHECKING: "False"
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          PROJECT_NAME: ${{ secrets.PROJECT_NAME }}
+        run: |
+          ansible-playbook ansible/playbook.yml \
+            -i "${SERVER_IP}," \
+            --private-key /tmp/deploy_key \
+            -u ubuntu \
+            -e "rds_host=${RDS_HOST}" \
+            -e "db_password=${DB_PASSWORD}" \
+            -e "db_name=appdb" \
+            -e "db_user=appuser" \
+            -e "project_name=${PROJECT_NAME}"
+
+      #  Health-check verification 
+      - name: Health check
+        run: |
+          echo "Waiting 15s for app to fully start..."
+          sleep 15
+          echo "Hitting http://${SERVER_IP}/health/ ..."
+          for i in $(seq 1 10); do
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+              --max-time 15 "http://${SERVER_IP}/health/" || echo "000")
+            echo "Attempt $i: HTTP $HTTP_CODE"
+            if [[ "$HTTP_CODE" =~ ^[23] ]]; then
+              echo "Health check passed with HTTP $HTTP_CODE"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "ERROR: Health check failed - app did not return 2xx/3xx after 10 attempts"
+          exit 1
+
+      #  Cleanup sensitive key material 
+      - name: Cleanup SSH key files
+        if: always()
+        run: |-
+          rm -f /tmp/deploy_key /tmp/deploy_key.pub
